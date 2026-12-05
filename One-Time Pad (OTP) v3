@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Secure Offline OTP + HMAC-SHA-512 (Fixed Length, 1000-byte payload)</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; text-align: center; background-color: #f4f4f4; }
+        .container { background: white; padding: 20px; border-radius: 10px; box-shadow: 0px 0px 10px rgba(0,0,0,0.1); display: inline-block; margin-top: 20px; max-width: 920px; text-align: left; }
+        h2 { text-align: center; }
+        textarea, input[type="number"], input[type="file"], select { width: 95%; margin: 8px 0; font-size: 15px; border-radius: 5px; padding: 8px; box-sizing: border-box; }
+        textarea { height: 180px; resize: vertical; font-family: monospace; }
+        button { padding: 10px 18px; font-size: 15px; margin: 6px 4px; border-radius: 5px; border: none; cursor: pointer; background-color: #007BFF; color: white; }
+        button:hover { background-color: #0056b3; }
+        button.secondary { background-color: #6c757d; }
+        button.secondary:hover { background-color: #545b62; }
+        label { display: block; margin-top: 10px; font-weight: bold; }
+        .status { margin: 10px 0; padding: 8px; background: #e9ecef; border-radius: 5px; font-size: 14px; }
+        .warning { color: #856404; background: #fff3cd; padding: 10px; border-radius: 5px; margin: 10px 0; font-size: 13px; }
+        hr { margin: 20px 0; border: none; border-top: 1px solid #ddd; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h2>Secure Offline One-Time Pad + HMAC-SHA-512<br>(Fixed-Length Output, Full 1000-byte Payload)</h2>
+        <div class="warning">
+            <strong>Usage & Security Notes:</strong><br>
+            • Fully offline. Pad must be exchanged physically only.<br>
+            • Plaintext capacity remains a full <strong>1000 bytes</strong> (UTF-8). No reduction.<br>
+            • Every ciphertext is exactly the same length (length-hiding via random padding + encrypted length field).<br>
+            • Per-slot layout: 2-byte encrypted length + 1000-byte padded message block + 64-byte one-time HMAC-SHA-512 key.<br>
+            • Output: Base64(length_cipher || 1000-byte_cipher || 64-byte HMAC-SHA-512 tag). Always fixed size.<br>
+            • MAC is verified before any decryption. Failure = reject.<br>
+            • Both parties must use the identical pad and the same slot numbering.<br>
+            • Total pad size for 1 year (both directions): 18,676,320 bytes.
+        </div>
+
+        <h3>1. Generate 1-Year Pad</h3>
+        <p>Total size: 18,676,320 bytes (2 directions × 8760 hours × 1066 bytes/slot)</p>
+        <button onclick="generatePad()">Generate & Download Pad (.bin)</button>
+        <div id="genStatus" class="status">Ready</div>
+
+        <hr>
+
+        <h3>2. Load Pad</h3>
+        <input type="file" id="padFile" accept=".bin,application/octet-stream">
+        <button onclick="loadPad()">Load Pad</button>
+        <div id="loadStatus" class="status">Not loaded</div>
+
+        <hr>
+
+        <h3>3. Encrypt (Send)</h3>
+        <label>Message (plaintext, ≤ 1000 bytes):</label>
+        <textarea id="plainText" placeholder="Enter message (up to 1000 bytes UTF-8)..."></textarea>
+        <label>Slot Number (0 ~ 8759):</label>
+        <input type="number" id="encSlot" min="0" max="8759" value="0">
+        <label>Direction:</label>
+        <select id="encDir">
+            <option value="atob">A → B</option>
+            <option value="btoa">B → A</option>
+        </select>
+        <button onclick="doEncrypt()">Encrypt</button>
+        <button class="secondary" onclick="copyOutput('cipherOut')">Copy Ciphertext</button>
+        <label>Fixed-length Ciphertext + Tag (Base64):</label>
+        <textarea id="cipherOut" readonly placeholder="Always the same length..."></textarea>
+
+        <hr>
+
+        <h3>4. Decrypt (Receive)</h3>
+        <label>Ciphertext + Tag (Base64):</label>
+        <textarea id="cipherIn" placeholder="Paste Base64..."></textarea>
+        <label>Slot Number (0 ~ 8759):</label>
+        <input type="number" id="decSlot" min="0" max="8759" value="0">
+        <label>Direction:</label>
+        <select id="decDir">
+            <option value="atob">A → B</option>
+            <option value="btoa">B → A</option>
+        </select>
+        <button onclick="doDecrypt()">Decrypt</button>
+        <button class="secondary" onclick="copyOutput('plainOut')">Copy Plaintext</button>
+        <label>Plaintext Result:</label>
+        <textarea id="plainOut" readonly placeholder="Decrypted message..."></textarea>
+    </div>
+
+    <script>
+        const HOURS_PER_YEAR = 365 * 24; // 8760
+        const MSG_BLOCK = 1000;
+        const LEN_FIELD = 2;
+        const MAC_KEY_BYTES = 64;          // one-time HMAC-SHA-512 key
+        const TAG_BYTES = 64;              // full HMAC-SHA-512
+        const SLOT_BYTES = LEN_FIELD + MSG_BLOCK + MAC_KEY_BYTES; // 1066
+        const PAD_SIZE = HOURS_PER_YEAR * SLOT_BYTES * 2; // 18,676,320
+
+        let pad = null;
+
+        function setStatus(id, text) {
+            document.getElementById(id).textContent = text;
+        }
+
+        function generatePad() {
+            setStatus('genStatus', 'Generating random data...');
+            const padBytes = new Uint8Array(PAD_SIZE);
+            const chunk = 65536;
+            let offset = 0;
+            function fillNext() {
+                if (offset >= PAD_SIZE) {
+                    const blob = new Blob([padBytes], { type: 'application/octet-stream' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `otp_pad_1year_${PAD_SIZE}bytes.bin`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                    setStatus('genStatus', `Done. Downloaded ${PAD_SIZE.toLocaleString()} bytes`);
+                    return;
+                }
+                const end = Math.min(offset + chunk, PAD_SIZE);
+                crypto.getRandomValues(padBytes.subarray(offset, end));
+                offset = end;
+                setStatus('genStatus', `Generating... ${Math.round(offset / PAD_SIZE * 100)}%`);
+                setTimeout(fillNext, 0);
+            }
+            fillNext();
+        }
+
+        function loadPad() {
+            const fileInput = document.getElementById('padFile');
+            if (!fileInput.files || !fileInput.files.length) {
+                alert('Select a .bin file first');
+                return;
+            }
+            const reader = new FileReader();
+            reader.onload = e => {
+                const loaded = new Uint8Array(e.target.result);
+                if (loaded.length !== PAD_SIZE) {
+                    alert(`Size mismatch!\nExpected: ${PAD_SIZE}\nGot: ${loaded.length}`);
+                    setStatus('loadStatus', 'Load failed: wrong size');
+                    pad = null;
+                    return;
+                }
+                pad = loaded;
+                setStatus('loadStatus', `Loaded: ${pad.length.toLocaleString()} bytes`);
+            };
+            reader.onerror = () => {
+                alert('Read failed');
+                setStatus('loadStatus', 'Read failed');
+            };
+            reader.readAsArrayBuffer(fileInput.files[0]);
+        }
+
+        function getOffset(slot, dir) {
+            const base = (dir === 'atob') ? 0 : HOURS_PER_YEAR * SLOT_BYTES;
+            return base + slot * SLOT_BYTES;
+        }
+
+        function bytesToBase64(bytes) {
+            let s = '';
+            for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+            return btoa(s);
+        }
+
+        function base64ToBytes(b64) {
+            const bin = atob(b64.trim());
+            const out = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+        }
+
+        async function hmacSha512(keyBytes, data) {
+            const key = await crypto.subtle.importKey(
+                'raw', keyBytes, { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']
+            );
+            const sig = await crypto.subtle.sign('HMAC', key, data);
+            return new Uint8Array(sig); // full 64 bytes
+        }
+
+        async function hmacVerify(keyBytes, data, tag) {
+            const expected = await hmacSha512(keyBytes, data);
+            if (expected.length !== tag.length) return false;
+            let diff = 0;
+            for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ tag[i];
+            return diff === 0;
+        }
+
+        async function doEncrypt() {
+            if (!pad) { alert('Load pad first'); return; }
+            const text = document.getElementById('plainText').value;
+            const slot = parseInt(document.getElementById('encSlot').value, 10);
+            const dir = document.getElementById('encDir').value;
+
+            if (isNaN(slot) || slot < 0 || slot >= HOURS_PER_YEAR) {
+                alert('Slot must be 0–8759');
+                return;
+            }
+
+            const msg = new TextEncoder().encode(text);
+            if (msg.length > MSG_BLOCK) {
+                alert(`Message too long (${msg.length} > ${MSG_BLOCK})`);
+                return;
+            }
+
+            const offset = getOffset(slot, dir);
+
+            // Build 1000-byte padded block
+            const padded = new Uint8Array(MSG_BLOCK);
+            padded.set(msg);
+            if (msg.length < MSG_BLOCK) {
+                crypto.getRandomValues(padded.subarray(msg.length));
+            }
+
+            // Encrypt length (2 bytes BE)
+            const lenCipher = new Uint8Array(2);
+            lenCipher[0] = (msg.length >> 8) ^ pad[offset];
+            lenCipher[1] = (msg.length & 0xff) ^ pad[offset + 1];
+
+            // Encrypt message block
+            const msgCipher = new Uint8Array(MSG_BLOCK);
+            for (let i = 0; i < MSG_BLOCK; i++) {
+                msgCipher[i] = padded[i] ^ pad[offset + LEN_FIELD + i];
+            }
+
+            // MAC key
+            const macKey = pad.subarray(offset + LEN_FIELD + MSG_BLOCK, offset + SLOT_BYTES);
+
+            // Data to authenticate: length_cipher || msg_cipher
+            const toMac = new Uint8Array(LEN_FIELD + MSG_BLOCK);
+            toMac.set(lenCipher, 0);
+            toMac.set(msgCipher, LEN_FIELD);
+
+            const tag = await hmacSha512(macKey, toMac);
+
+            // Final output: length_cipher || msg_cipher || tag
+            const out = new Uint8Array(LEN_FIELD + MSG_BLOCK + TAG_BYTES);
+            out.set(lenCipher, 0);
+            out.set(msgCipher, LEN_FIELD);
+            out.set(tag, LEN_FIELD + MSG_BLOCK);
+
+            document.getElementById('cipherOut').value = bytesToBase64(out);
+            setStatus('genStatus', `Encrypted | Slot ${slot} | ${dir === 'atob' ? 'A→B' : 'B→A'} | ${msg.length} bytes payload | fixed-length output`);
+        }
+
+        async function doDecrypt() {
+            if (!pad) { alert('Load pad first'); return; }
+            const b64 = document.getElementById('cipherIn').value.trim();
+            const slot = parseInt(document.getElementById('decSlot').value, 10);
+            const dir = document.getElementById('decDir').value;
+
+            if (isNaN(slot) || slot < 0 || slot >= HOURS_PER_YEAR) {
+                alert('Slot must be 0–8759');
+                return;
+            }
+            if (!b64) { alert('Enter ciphertext'); return; }
+
+            let full;
+            try { full = base64ToBytes(b64); }
+            catch { alert('Invalid Base64'); return; }
+
+            const expectedLen = LEN_FIELD + MSG_BLOCK + TAG_BYTES;
+            if (full.length !== expectedLen) {
+                alert(`Wrong length (expected ${expectedLen}, got ${full.length})`);
+                return;
+            }
+
+            const lenCipher = full.subarray(0, LEN_FIELD);
+            const msgCipher = full.subarray(LEN_FIELD, LEN_FIELD + MSG_BLOCK);
+            const tag = full.subarray(LEN_FIELD + MSG_BLOCK);
+
+            const offset = getOffset(slot, dir);
+            const macKey = pad.subarray(offset + LEN_FIELD + MSG_BLOCK, offset + SLOT_BYTES);
+
+            const toMac = full.subarray(0, LEN_FIELD + MSG_BLOCK);
+            const ok = await hmacVerify(macKey, toMac, tag);
+            if (!ok) {
+                alert('MAC verification failed — tampered, wrong slot, or wrong pad');
+                document.getElementById('plainOut').value = '';
+                return;
+            }
+
+            // Decrypt length
+            const len = ((lenCipher[0] ^ pad[offset]) << 8) | (lenCipher[1] ^ pad[offset + 1]);
+            if (len > MSG_BLOCK) {
+                alert('Invalid length after decryption');
+                return;
+            }
+
+            // Decrypt message block
+            const padded = new Uint8Array(MSG_BLOCK);
+            for (let i = 0; i < MSG_BLOCK; i++) {
+                padded[i] = msgCipher[i] ^ pad[offset + LEN_FIELD + i];
+            }
+
+            const plain = padded.subarray(0, len);
+            document.getElementById('plainOut').value = new TextDecoder('utf-8', { fatal: false }).decode(plain);
+        }
+
+        function copyOutput(id) {
+            const el = document.getElementById(id);
+            el.select();
+            navigator.clipboard.writeText(el.value)
+                .then(() => alert('Copied'))
+                .catch(() => alert('Copy failed'));
+        }
+    </script>
+</body>
+</html>
